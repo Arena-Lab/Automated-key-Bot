@@ -183,6 +183,8 @@ class KB:
              InlineKeyboardButton(text="🔧 Maintenance Msg", callback_data="set_maint")],
             [InlineKeyboardButton(text="🔴 How to Buy Text", callback_data="set_howto")],
             [InlineKeyboardButton(text=db_label, callback_data="adm_dbbak_toggle")],
+            [InlineKeyboardButton(text="📤 Send DB Backup Now", callback_data="adm_dbbak_now"),
+             InlineKeyboardButton(text="📤 Send Keys CSV Now", callback_data="adm_keycsv_now")],
             [InlineKeyboardButton(text=maint_label, callback_data="adm_maintoggle")],
             [InlineKeyboardButton(text="🔙 Dashboard", callback_data="adm_dash")],
         ])

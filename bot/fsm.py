@@ -36,13 +36,17 @@ class AdminStates(StatesGroup):
     rs_code_bulk = State()
     rs_price_plan = State()
     rs_price_value = State()
+    rs_cost_value = State()
     rs_override_reseller = State()
     rs_override_plan = State()
     rs_override_value = State()
     rs_suspend_reason = State()
-    rs_min_recharge = State()
 
 
 class ResellerStates(StatesGroup):
     redeem_code = State()
     buy_confirm = State()
+    login_id = State()
+    login_pass = State()
+    chgp_current = State()
+    chgp_new = State()

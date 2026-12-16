@@ -50,6 +50,8 @@ async def _panel_kb(db, reseller) -> InlineKeyboardMarkup:
          _btn("💳 Transactions", "rs_txns")],
         [_btn("📊 My Statistics", "rs_stats"),
          _btn("👤 My Account", "rs_account")],
+        [_btn("🔐 Change Password", "rs_chpass"),
+         _btn("🚪 Logout", "rs_logout")],
         [_btn("🔙 Shop Menu", "rs_close")],
     ])
 
@@ -58,7 +60,7 @@ async def _panel_text(db, reseller) -> str:
     bal = rs.usdt_fmt(reseller.get("balance_cents", 0))
     return (f"🏪 <b>RESELLER PANEL</b>\n\n"
             f"💰 Wallet Balance: <b>{bal}</b> USDT\n"
-            f"🆔 Code: <code>{_ESC(reseller.get('reseller_code','-'))}</code>\n\n"
+            f"🔑 Login ID: <code>{_ESC(reseller.get('login_id','-'))}</code>\n\n"
             f"All prices in <b>USDT</b>. Buy products at reseller rates, "
             f"pay from your wallet.")
 
@@ -78,8 +80,8 @@ async def _require_reseller(message, db, tid=None):
         return None
     r = await rs.get_reseller(db, uid)
     if not r or r.get("status") == "pending":
-        await message.answer("🎁 You are not an approved reseller yet. "
-                             "Tap 👑 Resellers to apply.",
+        await message.answer("🔐 You are not logged in as a reseller. "
+                             "Tap 👑 Resellers and enter your credentials.",
                              reply_markup=KB.reply_menu())
         return None
     if r.get("status") == "suspended":
@@ -93,6 +95,119 @@ async def _require_reseller(message, db, tid=None):
                              reply_markup=KB.reply_menu())
         return None
     return r
+
+
+# ---------------- login / logout / password ----------------
+
+async def start_login(message, state: FSMContext):
+    """Entry point for credential login (called from customer reseller btn)."""
+    await state.clear()
+    await state.set_state(ResellerStates.login_id)
+    await message.answer(
+        "🔐 <b>RESELLER LOGIN</b>\n\n"
+        "Send your <b>Reseller ID</b> (e.g. <code>RS-XXXXXXXX</code>):",
+        parse_mode="HTML")
+
+
+@router.message(ResellerStates.login_id, F.text)
+async def msg_login_id(message: types.Message, state: FSMContext):
+    lid = (message.text or "").strip().upper()
+    if not lid or len(lid) > 40:
+        await message.answer("❌ Invalid ID. Send your reseller ID "
+                             "(e.g. <code>RS-XXXXXXXX</code>).",
+                             parse_mode="HTML")
+        return
+    await state.update_data(lid=lid)
+    await state.set_state(ResellerStates.login_pass)
+    await message.answer("🔑 Now send your <b>password</b>:", parse_mode="HTML")
+
+
+@router.message(ResellerStates.login_pass, F.text)
+async def msg_login_pass(message: types.Message, state: FSMContext, db):
+    data = await state.get_data()
+    lid = data.get("lid", "")
+    await state.clear()
+    u = message.from_user
+    ok, msg, r = await rs.login(db, lid, message.text,
+                                u.id, getattr(u, "username", "") or "",
+                                getattr(u, "first_name", "") or "")
+    if ok:
+        await _send_panel(message, db, r)
+    else:
+        await message.answer(msg, parse_mode="HTML",
+                             reply_markup=KB.reply_menu())
+
+
+@router.callback_query(F.data == "rs_logout")
+async def cb_logout(callback: types.CallbackQuery, state: FSMContext, db):
+    await callback.answer()
+    await state.clear()
+    r = await rs.get_reseller(db, callback.from_user.id)
+    if r and r.get("telegram_id") is not None:
+        await rs.logout(db, r)
+        await callback.message.answer(
+            "🚪 <b>Logged out.</b>\n\nThis reseller account can now be used "
+            "on another Telegram. Use 👑 Resellers to log back in.",
+            parse_mode="HTML", reply_markup=KB.reply_menu())
+    else:
+        await callback.message.answer("ℹ️ You were not logged in.",
+                                      reply_markup=KB.reply_menu())
+
+
+@router.callback_query(F.data == "rs_chpass")
+async def cb_chpass(callback: types.CallbackQuery, state: FSMContext, db):
+    await callback.answer()
+    r = await rs.get_reseller(db, callback.from_user.id)
+    if not r or r.get("status") != "active":
+        await callback.message.answer("🔒 Reseller panel unavailable.",
+                                      reply_markup=KB.reply_menu())
+        return
+    await state.set_state(ResellerStates.chgp_current)
+    await state.update_data(rid=str(r["_id"]))
+    await callback.message.answer(
+        "🔐 <b>CHANGE PASSWORD</b>\n\nSend your <b>current password</b>:",
+        parse_mode="HTML")
+
+
+async def _chgp_reseller(message, state, db):
+    data = await state.get_data()
+    r = await db.resellers.find_one({"_id": data.get("rid")})
+    if not r or r.get("telegram_id") != message.from_user.id:
+        await state.clear()
+        await message.answer("❌ Account not found or session expired.",
+                             reply_markup=KB.reply_menu())
+        return None
+    return r
+
+
+@router.message(ResellerStates.chgp_current, F.text)
+async def msg_chgp_current(message: types.Message, state: FSMContext, db):
+    r = await _chgp_reseller(message, state, db)
+    if not r:
+        return
+    if not rs.verify_login_password(r, message.text):
+        await state.clear()
+        await message.answer("❌ Current password is incorrect.",
+                             reply_markup=KB.reply_menu())
+        return
+    await state.set_state(ResellerStates.chgp_new)
+    await message.answer(
+        "✏️ Send your <b>new password</b> (6-64 characters, anything you like):",
+        parse_mode="HTML")
+
+
+@router.message(ResellerStates.chgp_new, F.text)
+async def msg_chgp_new(message: types.Message, state: FSMContext, db):
+    r = await _chgp_reseller(message, state, db)
+    if not r:
+        return
+    await state.clear()
+    ok, msg = await rs.set_password(db, r, message.text)
+    if ok:
+        await message.answer(msg + "\n\nUse it next time you log in.",
+                             reply_markup=await _panel_kb(db, r))
+    else:
+        await message.answer(msg, reply_markup=KB.reply_menu())
 
 
 # ---------------- panel entry ----------------
@@ -256,6 +371,77 @@ async def cb_buy_do(callback: types.CallbackQuery, state: FSMContext, db):
         await svc.resend_product_files(callback.bot, r["telegram_id"], product)
     except Exception as e:
         logger.warning("reseller file resend failed: %s", e)
+    await _notify_sale(callback.bot, r, product, plan, order, bal)
+    await _notify_profit(callback.bot, db, plan, order)
+
+
+async def _notify_profit(bot, db, plan, order):
+    """Profit ping to the reseller-sales group topic, right after the
+    purchase alert. Line 1 = this sale, line 2 = running total profit."""
+    cost = plan.get("cost_cents")
+    chat_id = Config.RESELLER_SALES_CHAT_ID
+    if cost is None or not chat_id:
+        return  # cost not configured, or no alert topic set
+    sold = int(order.get("price_usdt_cents") or 0)
+    profit = sold - int(cost)
+
+    # running total across all reseller orders. Orders store the cost at
+    # purchase time; older orders fall back to the plan's current cost.
+    total, counted = 0, 0
+    try:
+        orders = await db.orders.find({"source": "reseller"}) \
+            .to_list(10000)
+        plans = await db.plans.find({}).to_list(1000)
+        cost_by_plan = {str(p["_id"]): p.get("cost_cents") for p in plans}
+        for o in orders:
+            c = o.get("cost_cents")
+            if c is None:
+                c = cost_by_plan.get(str(o.get("plan_id")))
+            if c is None:
+                continue
+            total += int(o.get("price_usdt_cents") or 0) - int(c)
+            counted += 1
+    except Exception as e:
+        logger.warning("profit total calc failed: %s", e)
+
+    text = (f"💹 <b>Profit: {rs.usdt_fmt(profit)} USDT</b> "
+            f"(cost {rs.usdt_fmt(cost)} → sold {rs.usdt_fmt(sold)})")
+    if counted:
+        text += f"\n📈 <b>Total Profit: {rs.usdt_fmt(total)} USDT</b> " \
+                f"({counted} sales)"
+    try:
+        kwargs = {"message_thread_id": Config.RESELLER_SALES_THREAD_ID} \
+            if Config.RESELLER_SALES_THREAD_ID else {}
+        await bot.send_message(chat_id, text, parse_mode="HTML", **kwargs)
+    except Exception as e:
+        logger.warning("profit notify failed: %s", e)
+
+
+async def _notify_sale(bot, reseller, product, plan, order, bal):
+    """Ping the admin group topic on every reseller purchase."""
+    chat_id = Config.RESELLER_SALES_CHAT_ID
+    if not chat_id:
+        return
+    lid = reseller.get("login_id") or "-"
+    tg = reseller.get("telegram_id")
+    who = f"@{reseller.get('tg_username')}" if reseller.get("tg_username") else (
+        f"<code>{tg}</code>" if tg is not None else "not logged in")
+    text = (
+        "🛒 <b>RESELLER PURCHASE</b>\n━━━━━━━━━━━━━━━━━━\n\n"
+        f"🔑 Account: <code>{_ESC(lid)}</code>\n"
+        f"📱 Telegram: {who}\n"
+        f"🎮 Product: {_ESC(product.get('name',''))}\n"
+        f"⏱️ Plan: {_ESC(plan.get('name',''))}\n"
+        f"💵 Price: <b>{rs.usdt_fmt(order.get('price_usdt_cents'))}</b> USDT\n"
+        f"👛 Wallet left: <b>{rs.usdt_fmt(bal)}</b> USDT\n"
+        f"🆔 Order: <code>{order.get('order_id','')}</code>\n"
+        f"🕐 {_ESC(svc.fmt_ist(order.get('created_at')))}")
+    try:
+        kwargs = {"message_thread_id": Config.RESELLER_SALES_THREAD_ID} \
+            if Config.RESELLER_SALES_THREAD_ID else {}
+        await bot.send_message(chat_id, text, parse_mode="HTML", **kwargs)
+    except Exception as e:
+        logger.warning("reseller sale notify failed: %s", e)
 
 
 # ---------------- redeem ----------------
@@ -301,9 +487,8 @@ async def cb_purchases(callback: types.CallbackQuery, db):
     r = await rs.get_reseller(db, callback.from_user.id)
     if not r or r.get("status") != "active":
         return
-    orders = await db.orders.find(
-        {"telegram_id": r["telegram_id"], "source": "reseller"}
-    ).sort("created_at", -1).to_list(30)
+    orders = [o for o in await rs.account_history(db, "orders", r, 30)
+              if o.get("source") == "reseller"]
     if not orders:
         await callback.message.answer("📦 No purchases yet.", reply_markup=KB.reply_menu())
         return
@@ -329,8 +514,7 @@ async def cb_txns(callback: types.CallbackQuery, db):
     r = await rs.get_reseller(db, callback.from_user.id)
     if not r or r.get("status") != "active":
         return
-    txns = await db.wallet_txns.find(
-        {"telegram_id": r["telegram_id"]}).sort("created_at", -1).to_list(30)
+    txns = await rs.account_history(db, "wallet_txns", r, 30)
     if not txns:
         await callback.message.answer("💳 No transactions yet.", reply_markup=KB.reply_menu())
         return
@@ -355,12 +539,10 @@ async def cb_stats_view(callback: types.CallbackQuery, db):
     r = await rs.get_reseller(db, callback.from_user.id)
     if not r or r.get("status") != "active":
         return
-    orders = await db.orders.find(
-        {"telegram_id": r["telegram_id"], "source": "reseller"}
-    ).to_list(500)
-    txns = await db.wallet_txns.find(
-        {"telegram_id": r["telegram_id"], "type": {"$ne": "purchase"}}
-    ).to_list(500)
+    orders = [o for o in await rs.account_history(db, "orders", r, 500)
+              if o.get("source") == "reseller"]
+    txns = [t for t in await rs.account_history(db, "wallet_txns", r, 500)
+            if t.get("type") != "purchase"]
     spent = sum(int(o.get("price_usdt_cents", 0)) for o in orders)
     recharged = sum(int(t.get("amount_cents", 0)) for t in txns
                     if int(t.get("amount_cents", 0)) > 0)
@@ -389,15 +571,15 @@ async def cb_account(callback: types.CallbackQuery, db):
     r = await rs.get_reseller(db, callback.from_user.id)
     if not r or r.get("status") != "active":
         return
-    orders = await db.orders.count_documents(
-        {"telegram_id": r["telegram_id"], "source": "reseller"})
+    orders = len([o for o in await rs.account_history(db, "orders", r, 500)
+                  if o.get("source") == "reseller"])
     await callback.message.answer(
         "👤 <b>MY ACCOUNT</b>\n━━━━━━━━━━━━━━━━━━\n\n"
-        f"🆔 Telegram ID: <code>{r['telegram_id']}</code>\n"
-        f"🎫 Code: <code>{_ESC(r.get('reseller_code','-'))}</code>\n"
+        f"🔑 Login ID: <code>{_ESC(r.get('login_id','-'))}</code>\n"
+        f"🆔 Telegram ID: <code>{r.get('telegram_id','-')}</code>\n"
         f"📊 Status: <b>{_ESC(r.get('status',''))}</b>\n"
         f"💰 Balance: <b>{rs.usdt_fmt(r.get('balance_cents',0))}</b> USDT\n"
         f"🛒 Purchases: <b>{orders}</b>\n"
         f"📅 Joined: {_ESC(svc.fmt_ist(r.get('created_at')))}\n"
-        f"✅ Approved: {_ESC(svc.fmt_ist(r.get('approved_at')))}",
+        f"🕐 Last Login: {_ESC(svc.fmt_ist(r.get('last_login_at')))}",
         parse_mode="HTML", reply_markup=KB.reply_menu())

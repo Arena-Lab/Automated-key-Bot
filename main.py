@@ -205,26 +205,23 @@ async def _payverify_cycle(bot: Bot, db, cfg):
         except (TypeError, ValueError):
             amt = 0.0
         audit = "\n".join([
-            "🤖 <b>AUTO-VERIFIED PAYMENT</b>", "",
-            "👤 <b>User</b>",
+            "✅ <b>PAYMENT CONFIRMED</b>", "",
+            "👤 <b>Customer</b>",
             f"├ Name: {html.escape(str(disp))}",
-            f"├ User ID: <code>{fresh.get('telegram_id')}</code>",
+            f"├ ID: <code>{fresh.get('telegram_id')}</code>",
             f"└ Username: {uname}", "",
-            "💳 <b>Transaction</b>",
-            "├ Method: UPI Auto (Gmail IMAP)",
+            "🧾 <b>Order</b>",
             f"├ Order: <code>{fresh['order_id']}</code>",
             f"├ Product: {html.escape(str(fresh.get('product_name') or ''))}",
             f"├ Plan: {html.escape(str(fresh.get('plan_name') or ''))}",
             f"├ Amount: ₹{amt:.2f}",
-            f"├ Note: <code>{html.escape(str(fresh.get('verify_purpose') or ''))}</code>",
-            (f"├ UTR/TXN: <code>{html.escape(str(msg.utr))}</code>"
-             if msg.utr else "├ UTR/TXN: —"),
-            f"├ Gmail ID: <code>{html.escape(str(msg.message_id))}</code>",
+            (f"├ UTR: <code>{html.escape(str(msg.utr))}</code>"
+             if msg.utr else "├ UTR: —"),
             f"└ Time: {svc.fmt_ist(svc.now_utc())}", "",
-            "🔑 <b>Key</b>",
+            "🔑 <b>Key Delivered</b>",
             (f"└ <code>{html.escape(str(key_val))}</code>"
-             if key_val else "└ <b>None</b>"), "",
-            f"Delivery: {'✅ sent' if delivered else '⚠️ failed (key released)'}",
+             if key_val else "└ <b>Delivery failed</b>"), "",
+            f"Status: {'✅ Delivered' if delivered else '⚠️ Pending retry'}",
         ])
         await _verify_group_notice(bot, audit)
         await admin._log(db, admin_id, "auto_verify_payment",
@@ -261,14 +258,10 @@ async def payment_verify_job(bot: Bot):
 
 
 async def db_backup_job(bot: Bot):
-    """Send a raw store.db snapshot to the configured group every day at
-    00:00 IST. Controlled by the persistent `db_backup_enabled` setting
-    (default on; survives restarts)."""
-    import os
-    import sqlite3
-    import tempfile
+    """Send a raw store.db snapshot + keys CSV to the configured group
+    every day at 00:00 IST. Controlled by the persistent
+    `db_backup_enabled` setting (default on; survives restarts)."""
     from datetime import timedelta
-    from bot.store import DB_PATH
 
     IST_OFFSET = timedelta(hours=5, minutes=30)
     while True:
@@ -295,36 +288,12 @@ async def db_backup_job(bot: Bot):
                         logger.warning("DB backup skipped - "
                                        "STORE_DATABASE_BACKUP not configured")
                         break
-                    if not os.path.exists(DB_PATH):
-                        logger.error("DB backup failed - %s not found", DB_PATH)
-                        break
+                    thread_id = Config.DB_BACKUP_THREAD_ID
+                    send_kw = {"message_thread_id": thread_id} \
+                        if thread_id else {}
 
-                    def _snapshot() -> bytes:
-                        # sqlite3 online backup API - consistent copy while
-                        # the bot runs; committed WAL is included automatically.
-                        tmp = tempfile.NamedTemporaryFile(
-                            delete=False, suffix=".db",
-                            dir=os.path.dirname(DB_PATH) or None)
-                        tmp.close()
-                        try:
-                            src = sqlite3.connect(DB_PATH)
-                            dst = sqlite3.connect(tmp.name)
-                            try:
-                                src.backup(dst)
-                            finally:
-                                dst.close()
-                                src.close()
-                            with open(tmp.name, "rb") as f:
-                                return f.read()
-                        finally:
-                            try:
-                                os.remove(tmp.name)
-                            except OSError:
-                                pass
-
-                    data = await asyncio.to_thread(_snapshot)
-                    fname = (f"store_backup_"
-                             f"{svc.now_utc().strftime('%Y%m%d_%H%M')}.db")
+                    data, fname = await asyncio.to_thread(
+                        admin.build_db_snapshot)
                     await bot.send_document(
                         chat_id, BufferedInputFile(data, filename=fname),
                         caption=(f"🗄 <b>DAILY DATABASE BACKUP</b>\n\n"
@@ -332,9 +301,26 @@ async def db_backup_job(bot: Bot):
                                  f"🕐 {svc.fmt_ist(svc.now_utc())} IST\n\n"
                                  "<b>Restore:</b> stop the bot → replace "
                                  "<code>data/store.db</code> with this file → "
-                                 "start the bot."))
+                                 "start the bot."),
+                        **send_kw)
                     logger.info("Daily DB backup sent to %s (%d bytes)",
                                 chat_id, len(data))
+
+                    # keys CSV alongside - readable inventory snapshot
+                    try:
+                        kdata, kfname, kstats = await admin.build_keys_csv(db)
+                        await bot.send_document(
+                            chat_id,
+                            BufferedInputFile(kdata, filename=kfname),
+                            caption=(f"🔑 <b>DAILY KEYS BACKUP</b>\n\n"
+                                     f"📦 {kstats['total']} keys · "
+                                     f"🟢 {kstats['available']} avail · "
+                                     f"🔒 {kstats['sold']} sold\n"
+                                     f"🕐 {svc.fmt_ist(svc.now_utc())} IST"),
+                            **send_kw)
+                        logger.info("Daily keys backup sent to %s", chat_id)
+                    except Exception as ke:
+                        logger.error("Daily keys backup failed: %s", ke)
                     break
                 except asyncio.CancelledError:
                     raise
@@ -363,14 +349,10 @@ async def main():
         "maintenance_mode": False,
         "maintenance_message": "🔧 Bot is under maintenance. Please try later.",
         "reseller_enabled": Config.RESELLER_SYSTEM_ENABLED,
-        "reseller_apps_enabled": True,
         "reseller_purchases_enabled": True,
         "reseller_codes_enabled": True,
         "reseller_individual_pricing": True,
         "reseller_stats_enabled": True,
-        "reseller_min_enabled": True,
-        "reseller_min_cents": 30000,
-        "reseller_min_scope": "all",
         "reseller_allow_negative": False,
         "how_to_text": None,
         "db_backup_enabled": True,

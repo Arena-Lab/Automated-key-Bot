@@ -4,6 +4,8 @@ All reseller money is USDT stored as INTEGER CENTS (usd_cents = USDT * 100)
 to avoid floating-point errors. Customer shop stays INR - never mix.
 """
 
+import hashlib
+import hmac
 import secrets
 import string
 from datetime import datetime, timedelta
@@ -41,14 +43,10 @@ def usdt_fmt(cents) -> str:
 
 RES_DEFAULTS = {
     "reseller_enabled": True,
-    "reseller_apps_enabled": True,
     "reseller_purchases_enabled": True,
     "reseller_codes_enabled": True,
     "reseller_individual_pricing": True,
     "reseller_stats_enabled": True,
-    "reseller_min_enabled": True,
-    "reseller_min_cents": 30000,           # $300.00 initial (editable)
-    "reseller_min_scope": "all",           # 'all' recharges | 'first' qualification only
     "reseller_allow_negative": False,
 }
 
@@ -136,10 +134,11 @@ async def set_override(db, reseller_oid, plan_id, cents: Optional[int]):
 
 async def _txn(db, reseller_tid: int, ttype: str, amount_cents: int,
                balance_after: int, note: str = "", ref: str = "",
-               admin_id=None):
+               admin_id=None, reseller_id: str = ""):
     await db.wallet_txns.insert_one({
         "txn_id": f"TXN{ObjectId()}",
         "telegram_id": reseller_tid,
+        "reseller_id": reseller_id or "",
         "type": ttype,
         "amount_cents": int(amount_cents),
         "balance_after_cents": int(balance_after),
@@ -150,22 +149,17 @@ async def _txn(db, reseller_tid: int, ttype: str, amount_cents: int,
 
 
 async def wallet_credit(db, reseller: Dict, cents: int, ttype: str,
-                        note: str = "", ref: str = "", admin_id=None,
-                        enforce_min: bool = False) -> Optional[int]:
-    """Atomically credit wallet + ledger. Returns new balance or None if
-    min-recharge rule blocks it."""
-    rs = await rsettings(db)
-    if enforce_min and rs.get("reseller_min_enabled") and \
-            rs.get("reseller_min_scope") == "all" and \
-            cents < int(rs.get("reseller_min_cents", 0)):
-        return None
+                        note: str = "", ref: str = "", admin_id=None
+                        ) -> int:
+    """Atomically credit wallet + ledger. Returns new balance."""
     tid = reseller["telegram_id"]
     res = await db.resellers.find_one_and_update(
         {"_id": reseller["_id"]},
         {"$inc": {"balance_cents": int(cents)},
          "$set": {"updated_at": svc.now_utc()}})
     new_bal = int((res or {}).get("balance_cents", 0))
-    await _txn(db, tid, ttype, cents, new_bal, note, ref, admin_id)
+    await _txn(db, tid, ttype, cents, new_bal, note, ref, admin_id,
+               reseller_id=reseller.get("login_id") or "")
     return new_bal
 
 
@@ -185,7 +179,8 @@ async def wallet_debit(db, reseller: Dict, cents: int, ttype: str,
     if not res:
         return None
     new_bal = int(res.get("balance_cents", 0))
-    await _txn(db, reseller["telegram_id"], ttype, -cents, new_bal, note, ref)
+    await _txn(db, reseller["telegram_id"], ttype, -cents, new_bal, note, ref,
+               reseller_id=reseller.get("login_id") or "")
     return new_bal
 
 
@@ -195,7 +190,7 @@ async def wallet_adjust(db, reseller: Dict, cents: int, ttype: str,
     would exceed balance (and negatives disabled)."""
     if cents >= 0:
         return await wallet_credit(db, reseller, cents, ttype, note,
-                                   admin_id=admin_id, enforce_min=False)
+                                   admin_id=admin_id)
     return await wallet_debit(db, reseller, -cents, ttype, note)
 
 
@@ -251,19 +246,203 @@ async def redeem_code(db, reseller: Dict, code: str):
                   "redeemed_at": svc.now_utc()}})
     if not res:
         return False, "❌ This code was already redeemed.", None
-    # min recharge rule on codes
     cents = int(doc.get("amount_cents", 0))
-    if rs.get("reseller_min_enabled") and rs.get("reseller_min_scope") == "all" \
-            and cents < int(rs.get("reseller_min_cents", 0)):
-        # refund the claim - code goes back to unused
-        await db.redeem_codes.update_one({"_id": doc["_id"]},
-            {"$set": {"status": "unused"},
-             "$unset": {"redeemed_by": "", "redeemed_at": ""}})
-        return False, (f"❌ This code (${usdt_fmt(cents)}) is below the "
-                       f"minimum recharge of {usdt_fmt(rs.get('reseller_min_cents'))}."), None
     bal = await wallet_credit(db, reseller, cents, "redeem",
                               note=f"Code {code}", ref=code)
     return True, f"✅ Code redeemed! Credited {usdt_fmt(cents)}.", bal
+
+
+# ---------------- credentials / sessions ----------------
+# Reseller accounts are created by admin (manual payment) with an auto
+# login_id + temp password. telegram_id = currently bound Telegram
+# (None = logged out). One account binds to one Telegram at a time.
+
+_PBKDF2_ITER = 200_000
+LOGIN_LOCKOUT_AFTER = 5
+LOGIN_LOCKOUT_MINUTES = 15
+
+
+def _hash_password(pw: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, _PBKDF2_ITER)
+    return f"pbkdf2${_PBKDF2_ITER}${salt.hex()}${dk.hex()}"
+
+
+def _verify_password(pw: str, stored: str) -> bool:
+    try:
+        _, iters, salt_hex, hash_hex = str(stored).split("$")
+        dk = hashlib.pbkdf2_hmac("sha256", (pw or "").strip().encode("utf-8"),
+                                 bytes.fromhex(salt_hex), int(iters))
+        return hmac.compare_digest(dk.hex(), hash_hex)
+    except Exception:
+        return False
+
+
+def verify_login_password(reseller: Dict, pw: str) -> bool:
+    h = reseller.get("password_hash")
+    return bool(h) and _verify_password(pw, h)
+
+
+def gen_login_id() -> str:
+    alphabet = string.ascii_uppercase + string.digits
+    return "RS-" + "".join(secrets.choice(alphabet) for _ in range(8))
+
+
+def gen_password() -> str:
+    alphabet = string.ascii_letters + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(10))
+
+
+async def _unique_login_id(db) -> str:
+    for _ in range(30):
+        lid = gen_login_id()
+        if not await db.resellers.find_one({"login_id": lid}):
+            return lid
+    raise RuntimeError("could not generate unique reseller login id")
+
+
+async def ensure_login_id(db, reseller: Dict) -> str:
+    """Backfill login_id for legacy reseller docs that predate credentials."""
+    lid = reseller.get("login_id")
+    if lid:
+        return lid
+    lid = await _unique_login_id(db)
+    await db.resellers.update_one({"_id": reseller["_id"]},
+        {"$set": {"login_id": lid, "updated_at": svc.now_utc()}})
+    reseller["login_id"] = lid
+    return lid
+
+
+async def create_account(db, admin_id=None):
+    """Create a credential reseller account. Returns (doc, temp_password)."""
+    lid = await _unique_login_id(db)
+    pw = gen_password()
+    doc = {
+        "_id": ObjectId(),
+        "login_id": lid,
+        "password_hash": _hash_password(pw),
+        "telegram_id": None,
+        "status": "active",
+        "balance_cents": 0,
+        "price_overrides": {},
+        "failed_attempts": 0,
+        "locked_until": None,
+        "created_by": admin_id,
+        "created_at": svc.now_utc(),
+        "updated_at": svc.now_utc(),
+    }
+    await db.resellers.insert_one(doc)
+    return doc, pw
+
+
+async def login(db, login_id: str, password: str, telegram_id: int,
+                username: str = "", first_name: str = ""):
+    """Validate credentials and bind this Telegram. Returns (ok, msg, doc)."""
+    rsys = await rsettings(db)
+    if not rsys.get("reseller_enabled"):
+        return False, "🔒 The reseller program is currently closed.", None
+    lid = (login_id or "").strip().upper()
+    password = (password or "").strip()
+    r = await db.resellers.find_one({"login_id": lid})
+    if not r:
+        return False, "❌ Invalid reseller ID or password.", None
+    if r.get("status") == "suspended":
+        return False, "🚫 This reseller account is suspended. Contact admin.", None
+    if r.get("status") != "active":
+        return False, "❌ This reseller account is not active.", None
+    lu = r.get("locked_until")
+    if lu and lu > svc.now_utc():
+        mins = max(1, int((lu - svc.now_utc()).total_seconds() // 60) + 1)
+        return False, f"🔒 Too many failed attempts. Try again in ~{mins} min.", None
+    if not verify_login_password(r, password):
+        fails = int(r.get("failed_attempts", 0)) + 1
+        upd = {"$inc": {"failed_attempts": 1},
+               "$set": {"updated_at": svc.now_utc()}}
+        if fails >= LOGIN_LOCKOUT_AFTER:
+            upd["$set"]["failed_attempts"] = 0
+            upd["$set"]["locked_until"] = svc.now_utc() + timedelta(
+                minutes=LOGIN_LOCKOUT_MINUTES)
+        await db.resellers.update_one({"_id": r["_id"]}, upd)
+        return False, "❌ Invalid reseller ID or password.", None
+    bound = r.get("telegram_id")
+    if bound is not None and int(bound) != int(telegram_id):
+        return False, ("🔒 This account is logged in on another Telegram.\n"
+                       "Log out there first, or ask admin to unbind it."), None
+    other = await db.resellers.find_one(
+        {"telegram_id": telegram_id, "_id": {"$ne": r["_id"]}})
+    if other:
+        lid2 = other.get("login_id") or str(other.get("telegram_id"))
+        return False, (f"🔒 This Telegram is already logged into reseller "
+                       f"account <code>{lid2}</code>. Log out first."), None
+    # atomic bind - only succeeds while unbound (or already bound to us)
+    res = await db.resellers.find_one_and_update(
+        {"_id": r["_id"], "telegram_id": None},
+        {"$set": {
+            "telegram_id": telegram_id,
+            "tg_username": username or "",
+            "tg_first_name": first_name or "",
+            "failed_attempts": 0, "locked_until": None,
+            "last_login_at": svc.now_utc(),
+            "updated_at": svc.now_utc()}})
+    if res is None:
+        # lost a bind race - re-check who holds it
+        cur = await db.resellers.find_one({"_id": r["_id"]})
+        cb = (cur or {}).get("telegram_id")
+        if cb is not None and int(cb) == int(telegram_id):
+            res = cur
+        else:
+            return False, ("🔒 This account was just logged in elsewhere. "
+                           "Try again."), None
+    return True, "✅ Login successful!", res
+
+
+async def logout(db, reseller: Dict):
+    await db.resellers.update_one({"_id": reseller["_id"]},
+        {"$set": {"telegram_id": None, "updated_at": svc.now_utc()}})
+
+
+async def unbind(db, reseller: Dict):
+    await logout(db, reseller)
+
+
+async def set_password(db, reseller: Dict, new_pw: str):
+    """Set a new password (user-chosen or admin-generated). Returns (ok,msg)."""
+    new_pw = (new_pw or "").strip()
+    if len(new_pw) < 6 or len(new_pw) > 64:
+        return False, "❌ Password must be 6-64 characters."
+    await db.resellers.update_one({"_id": reseller["_id"]},
+        {"$set": {"password_hash": _hash_password(new_pw),
+                  "failed_attempts": 0, "locked_until": None,
+                  "updated_at": svc.now_utc()}})
+    return True, "✅ Password updated."
+
+
+async def reset_password(db, reseller: Dict):
+    """Admin reset - returns a new random temp password."""
+    pw = gen_password()
+    await set_password(db, reseller, pw)
+    return pw
+
+
+async def account_history(db, coll: str, reseller: Dict,
+                          limit: int = 50) -> list:
+    """Orders/txns belonging to this ACCOUNT (login_id), merged with legacy
+    docs keyed only by the currently bound telegram_id. Deduped."""
+    seen, out = set(), []
+    lid = reseller.get("login_id")
+    tid = reseller.get("telegram_id")
+    for flt in ([{"reseller_id": lid}] if lid else []) + \
+               ([{"telegram_id": tid}] if tid is not None else []):
+        docs = await getattr(db, coll).find(flt).sort("created_at", -1) \
+            .to_list(limit)
+        for d in docs:
+            k = str(d.get("_id"))
+            if k not in seen:
+                seen.add(k)
+                out.append(d)
+    out.sort(key=lambda d: d.get("created_at") or datetime.min,
+             reverse=True)
+    return out[:limit]
 
 
 # ---------------- reseller purchase ----------------
@@ -305,6 +484,8 @@ async def reseller_buy(db, reseller: Dict, product: Dict, plan: Dict,
         "plan_name": plan.get("name", ""),
         "key_id": key["_id"], "key_value": key.get("key_value"),
         "status": "paid", "source": "reseller",
+        "reseller_id": reseller.get("login_id") or "",
+        "cost_cents": plan.get("cost_cents"),
         "price_usdt_cents": int(price_cents),
         "created_at": svc.now_utc(), "updated_at": svc.now_utc(),
         "paid_at": svc.now_utc(),

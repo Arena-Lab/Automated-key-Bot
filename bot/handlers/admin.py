@@ -1298,9 +1298,8 @@ async def cb_key_unlock_ok(callback: types.CallbackQuery, db):
 
 # ---- full inventory backup (CSV document) ----
 
-@router.callback_query(F.data == "adm_keybackup")
-async def cb_key_backup(callback: types.CallbackQuery, db):
-    await callback.answer("Preparing key backup…")
+async def build_keys_csv(db):
+    """Build the full key-inventory CSV. Returns (data, filename, stats)."""
     products = await db.products.find({}).to_list(500)
     plans = await db.plans.find({}).to_list(1000)
     keys = await db.keys.find({}).to_list(length=None)
@@ -1340,29 +1339,19 @@ async def cb_key_backup(callback: types.CallbackQuery, db):
     w = csv.writer(buf, lineterminator="\n")
     w.writerow(["Product", "Plan", "Validity", "Status", "Key", "Sold At"])
     w.writerows(rows)
-    data = buf.getvalue().encode("utf-8")
-
     fname = f"keys_backup_{svc.now_utc().strftime('%Y%m%d_%H%M')}.csv"
-    await _log(db, callback.from_user.id, "key_backup",
-               {"total": len(rows), "available": avail, "sold": sold})
-    await callback.message.answer_document(
-        BufferedInputFile(data, filename=fname),
-        caption=(f"🔑 <b>KEY BACKUP</b>\n\n"
-                 f"📦 {len(rows)} keys total\n"
-                 f"🟢 {avail} available | 🔒 {sold} sold\n\n"
-                 f"<i>Generated {svc.fmt_ist(svc.now_utc())}</i>"),
-        parse_mode="HTML")
+    return buf.getvalue().encode("utf-8"), fname, \
+        {"total": len(rows), "available": avail, "sold": sold}
 
 
 # ---- full database backup (raw .db snapshot) ----
 
-@router.callback_query(F.data == "adm_dbbak")
-async def cb_db_backup(callback: types.CallbackQuery, db):
-    await callback.answer("Preparing database backup…")
+def build_db_snapshot():
+    """Consistent raw copy of store.db. Blocking sqlite work - callers
+    should wrap in asyncio.to_thread. Returns (data, filename)."""
     src_path = store.DB_PATH
     if not os.path.exists(src_path):
-        await callback.message.answer("❌ Database file not found.")
-        return
+        raise FileNotFoundError(src_path)
     tmp = tempfile.NamedTemporaryFile(
         delete=False, suffix=".db", dir=os.path.dirname(src_path) or None)
     tmp.close()
@@ -1383,9 +1372,36 @@ async def cb_db_backup(callback: types.CallbackQuery, db):
             os.remove(tmp.name)
         except OSError:
             pass
-
-    size_mb = len(data) / (1024 * 1024)
     fname = f"store_backup_{svc.now_utc().strftime('%Y%m%d_%H%M')}.db"
+    return data, fname
+
+
+async def _backup_destination():
+    """(chat_id, thread_id) for group backups; falls back to admin DM."""
+    if Config.DB_BACKUP_GROUP_ID:
+        return Config.DB_BACKUP_GROUP_ID, Config.DB_BACKUP_THREAD_ID
+    return None, None
+
+
+@router.callback_query(F.data == "adm_keybackup")
+async def cb_key_backup(callback: types.CallbackQuery, db):
+    await callback.answer("Preparing key backup…")
+    data, fname, stats = await build_keys_csv(db)
+    await _log(db, callback.from_user.id, "key_backup", stats)
+    await callback.message.answer_document(
+        BufferedInputFile(data, filename=fname),
+        caption=(f"🔑 <b>KEY BACKUP</b>\n\n"
+                 f"📦 {stats['total']} keys total\n"
+                 f"🟢 {stats['available']} available | 🔒 {stats['sold']} sold\n\n"
+                 f"<i>Generated {svc.fmt_ist(svc.now_utc())}</i>"),
+        parse_mode="HTML")
+
+
+@router.callback_query(F.data == "adm_dbbak")
+async def cb_db_backup(callback: types.CallbackQuery, db):
+    await callback.answer("Preparing database backup…")
+    data, fname = await asyncio.to_thread(build_db_snapshot)
+    size_mb = len(data) / (1024 * 1024)
     await _log(db, callback.from_user.id, "db_backup",
                {"size_bytes": len(data)})
     await callback.message.answer_document(
@@ -1397,6 +1413,49 @@ async def cb_db_backup(callback: types.CallbackQuery, db):
                  "with this file → start the bot. All keys, users, orders and "
                  "settings come back exactly as they are."),
         parse_mode="HTML")
+
+
+# ---- send-now test buttons (deliver to the configured backup group) ----
+
+async def _send_backup_file(bot, chat_id, thread_id, data, fname, caption):
+    kwargs = {"message_thread_id": thread_id} if thread_id else {}
+    await bot.send_document(chat_id, BufferedInputFile(data, filename=fname),
+                            caption=caption, parse_mode="HTML", **kwargs)
+
+
+@router.callback_query(F.data == "adm_dbbak_now")
+async def cb_dbbak_now(callback: types.CallbackQuery, db):
+    await callback.answer("Sending database backup…")
+    chat_id, thread_id = await _backup_destination()
+    target = chat_id or callback.from_user.id
+    data, fname = await asyncio.to_thread(build_db_snapshot)
+    size_mb = len(data) / (1024 * 1024)
+    await _send_backup_file(
+        callback.bot, target, thread_id, data, fname,
+        f"🗄 <b>DATABASE BACKUP (manual test)</b>\n\n"
+        f"📦 Size: {size_mb:.2f} MB\n🕐 {svc.fmt_ist(svc.now_utc())}")
+    await callback.message.answer(
+        f"✅ Sent <code>{fname}</code> ({size_mb:.2f} MB) to "
+        f"<code>{target}</code>.", parse_mode="HTML")
+    await _log(db, callback.from_user.id, "db_backup_manual",
+               {"size_bytes": len(data), "target": target})
+
+
+@router.callback_query(F.data == "adm_keycsv_now")
+async def cb_keycsv_now(callback: types.CallbackQuery, db):
+    await callback.answer("Sending keys backup…")
+    chat_id, thread_id = await _backup_destination()
+    target = chat_id or callback.from_user.id
+    data, fname, stats = await build_keys_csv(db)
+    await _send_backup_file(
+        callback.bot, target, thread_id, data, fname,
+        f"🔑 <b>KEYS BACKUP (manual test)</b>\n\n"
+        f"📦 {stats['total']} keys · 🟢 {stats['available']} avail · "
+        f"🔒 {stats['sold']} sold\n🕐 {svc.fmt_ist(svc.now_utc())}")
+    await callback.message.answer(
+        f"✅ Sent <code>{fname}</code> ({stats['total']} keys) to "
+        f"<code>{target}</code>.", parse_mode="HTML")
+    await _log(db, callback.from_user.id, "key_backup_manual", stats)
 
 
 # ---- duplicate-key prompts (while in adding_keys state) ----

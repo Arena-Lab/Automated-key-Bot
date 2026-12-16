@@ -220,18 +220,17 @@ async def rb_reseller(message: types.Message, user: dict, state: FSMContext, db,
         from bot.handlers import reseller_shop
         await reseller_shop._send_panel(message, db, r)
         return
-    if r and r.get("status") == "pending":
-        await message.answer("⏳ Your reseller application is under review.")
+    if r and r.get("status") == "suspended":
+        await message.answer("🚫 Your reseller account is suspended. "
+                             "Contact admin.", reply_markup=KB.reply_menu())
         return
-    if not s.get("reseller_apps_enabled", True):
-        await message.answer("🎁 Reseller applications are currently closed.")
+    if r and r.get("status") in ("pending", "rejected"):
+        await message.answer("❌ Your reseller account is not active. "
+                             "Contact admin for credentials.",
+                             reply_markup=KB.reply_menu())
         return
-    await message.answer(
-        "🎁 <b>JOIN RESELLER PROGRAM</b>\n\nEarn discounts on every purchase!",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="📝 Apply Now", callback_data="res_apply")]]),
-    )
+    from bot.handlers import reseller_shop
+    await reseller_shop.start_login(message, state)
 
 
 # ---------------- Navigation callbacks (all send NEW messages) ----------------
@@ -560,41 +559,15 @@ async def cb_files(callback: types.CallbackQuery, user: dict, db):
         await callback.message.answer(txt)
 
 
-# ---------------- Reseller apply ----------------
+# ---------------- Reseller login ----------------
 
 @router.callback_query(F.data == "res_apply")
 async def cb_res_apply(callback: types.CallbackQuery, user: dict, state: FSMContext, db):
+    """Legacy 'Apply' button on old messages - now starts credential login."""
     await callback.answer()
     s = await svc.get_settings(db)
     if not s.get("reseller_enabled", Config.RESELLER_SYSTEM_ENABLED):
         await callback.message.answer("Reseller program closed.")
         return
-    if not s.get("reseller_apps_enabled", True):
-        await callback.answer("Reseller applications are currently closed.", show_alert=True)
-        return
-    existing = await db.resellers.find_one({"telegram_id": user["telegram_id"]})
-    if existing:
-        await callback.message.answer("Already registered/pending.")
-        return
-    await db.resellers.insert_one({
-        "telegram_id": user["telegram_id"],
-        "user_id": user["_id"],
-        "status": "pending",
-        "created_at": svc.now_utc(),
-    })
-    for aid in Config.ADMIN_IDS:
-        try:
-            await callback.bot.send_message(
-                aid,
-                f"📝 <b>New reseller application</b>\n\n"
-                f"{user.get('first_name','')} (@{user.get('username','-')})\n"
-                f"ID: <code>{user['telegram_id']}</code>",
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                    InlineKeyboardButton(text="✅ Approve", callback_data=f"res_ok_{user['telegram_id']}"),
-                    InlineKeyboardButton(text="❌ Reject", callback_data=f"res_no_{user['telegram_id']}"),
-                ]]),
-            )
-        except Exception:
-            pass
-    await callback.message.answer("✅ Application submitted! Admin will review.")
+    from bot.handlers import reseller_shop
+    await reseller_shop.start_login(callback.message, state)
