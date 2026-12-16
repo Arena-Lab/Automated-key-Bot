@@ -199,6 +199,7 @@ async def cb_detail(callback: types.CallbackQuery, db):
                   f"rst_{lid}"),
              _btn("🗑 Reject" if status == "pending" else "🔙 List",
                   f"rj_{lid}" if status == "pending" else "radm_list")],
+            [_btn("🗑️ Delete Account", f"rdel_{lid}")],
             [_btn("🔙 Resellers", "adm_resellers")],
         ]))
 
@@ -284,6 +285,45 @@ async def cb_reject_legacy(callback: types.CallbackQuery, db):
     await _log(db, callback.from_user.id, "reseller_reject", {"login_id": lid})
     await callback.message.answer(f"❌ Reseller <code>{lid}</code> rejected.",
                                   parse_mode="HTML")
+
+
+@router.callback_query(F.data.regexp(r"^rdel_RS-\w+$"))
+async def cb_delete_ask(callback: types.CallbackQuery, db):
+    lid = callback.data[5:]
+    await callback.answer()
+    r = await db.resellers.find_one({"login_id": lid})
+    if not r:
+        await callback.message.answer("❌ Reseller not found.")
+        return
+    await callback.message.answer(
+        f"🗑️ <b>DELETE ACCOUNT?</b>\n\n"
+        f"🔑 <code>{lid}</code> · Status: {_ESC(r.get('status',''))}\n\n"
+        "This permanently removes the login, wallet and transactions. "
+        "Past orders stay in sales history.",
+        parse_mode="HTML",
+        reply_markup=_ikb([
+            [_btn("✅ Yes, delete", f"rdelok_{lid}"),
+             _btn("❌ Cancel", f"radm_{lid}")]]))
+
+
+@router.callback_query(F.data.regexp(r"^rdelok_RS-\w+$"))
+async def cb_delete_do(callback: types.CallbackQuery, db):
+    lid = callback.data[7:]
+    await callback.answer("Deleting…")
+    r = await db.resellers.find_one({"login_id": lid})
+    if not r:
+        await callback.message.answer("❌ Reseller not found.")
+        return
+    await db.resellers.delete_one({"_id": r["_id"]})
+    # remove account-scoped wallet txns so nothing dangling references it
+    await db.wallet_txns.delete_many({"reseller_id": lid})
+    await _log(db, callback.from_user.id, "reseller_delete",
+               {"login_id": lid})
+    await callback.message.answer(
+        f"🗑️ Account <code>{lid}</code> deleted.",
+        parse_mode="HTML",
+        reply_markup=_ikb([[_btn("👥 All Resellers", "radm_list"),
+                            _btn("🔙 Menu", "adm_resellers")]]))
 
 
 # ---------------- wallet adjust ----------------
@@ -613,15 +653,17 @@ async def cb_product_prices(callback: types.CallbackQuery, db):
     for pl in plans:
         cur = pl.get("reseller_price_cents")
         cost = pl.get("cost_cents")
-        cost_txt = f" · cost {rs.usdt_fmt(cost)}" if cost is not None else ""
-        label = f"⏱️ {pl['name']} · ₹{pl.get('price','-')} → " + \
-                (rs.usdt_fmt(cur) if cur is not None else "❓ not set") + cost_txt
+        sell_txt = rs.usdt_fmt(cur) if cur is not None else "not set"
+        cost_txt = rs.usdt_fmt(cost) if cost is not None else "not set"
         code = svc.cbid(pl["_id"])
-        rows.append([_btn(label, f"rps_{code}"),
-                     _btn("🏷️ cost", f"rpc_{code}")])
+        rows.append([
+            _btn(f"💵 {pl['name'][:20]} → {sell_txt}", f"rps_{code}"),
+            _btn(f"🏷️ cost → {cost_txt}", f"rpc_{code}"),
+        ])
     rows.append([_btn("🔙 Pricing", "radm_pricing")])
     await callback.message.answer(
-        f"🎮 <b>{_ESC(product['name'])}</b>\n\nTap a plan for reseller price · 🏷️ sets your cost:",
+        f"🎮 <b>{_ESC(product['name'])}</b>\n\n"
+        "💵 button = price reseller pays (USDT) · 🏷️ = your cost (USDT)",
         parse_mode="HTML", reply_markup=_ikb(rows))
 
 
